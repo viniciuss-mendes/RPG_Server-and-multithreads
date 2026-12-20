@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RPG: heróis contra o chefe</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <p id="connection" class="banner" role="alert" hidden>Sem conexão com o servidor. Tentando de novo…</p>
+
+    <section id="boss" class="card" aria-label="Chefe">
+      <div id="boss-face" aria-hidden="true">🐲</div>
+      <div class="grow">
+        <h1>O Chefe</h1>
+        <div class="bar boss-bar"><div id="boss-bar"></div></div>
+        <p id="boss-life" class="numbers"></p>
+      </div>
+    </section>
+
+    <p id="result" class="banner" role="status" hidden></p>
+
+    <form id="join" class="card">
+      <h2>Escolha seu herói</h2>
+      <label for="name">Nome</label>
+      <input id="name" name="name" required maxlength="20" autocomplete="off">
+      <fieldset>
+        <legend>Classe</legend>
+        <div id="classes"></div>
+      </fieldset>
+      <button class="primary">Entrar na batalha</button>
+    </form>
+
+    <section id="hero" class="card" aria-label="Seu herói" hidden>
+      <div id="hero-status"></div>
+      <div id="actions">
+        <div class="options">
+          <button id="attack" class="primary">Atacar</button>
+          <button id="legendary" class="legendary">Voto Solene de Bul-Kathos</button>
+        </div>
+        <div id="spell-group" role="group" aria-labelledby="spells-title">
+          <h3 id="spells-title">Magias</h3>
+          <div id="spells" class="options"></div>
+        </div>
+        <div id="weapon-group" role="group" aria-labelledby="weapons-title">
+          <h3 id="weapons-title">Trocar de arma</h3>
+          <div id="weapons" class="options"></div>
+        </div>
+      </div>
+      <p id="fallen" hidden>Seu herói caiu. Espere o fim da batalha.</p>
+    </section>
+    <p id="error" role="alert"></p>
+
+    <div class="columns">
+      <section class="card">
+        <h2>Heróis na batalha</h2>
+        <ul id="heroes"></ul>
+      </section>
+      <section class="card">
+        <h2>Acontecimentos</h2>
+        <ol id="news" role="log" tabindex="0" aria-label="Acontecimentos"></ol>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
