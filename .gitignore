@@ -1,0 +1,10 @@
+# Build
+.gradle/
+build/
+*.class
+
+# Editors and systems
+.idea/
+*.iml
+.vscode/
+.DS_Store
