@@ -10,6 +10,23 @@ The interface is in Portuguese.
 
 ![A battle with three heroes, seen by one of them](docs/battle.png)
 
+<details>
+<summary>Choosing a hero, and the same game in a terminal</summary>
+
+![The eight classes, with their attributes](docs/classes.png)
+
+```text
+CHEFE  vida 9090/10000
+Carla  vida 2500/2500  mana 20/20  arma Cajado
+1) Atacar  2) Magia  3) Trocar de arma  4) VOTO SOLENE DE BUL-KATHOS!
+Sua ação:
+  * Ana causou 268 de dano com Cajado.
+  * O chefe recuperou 647 de vida.
+  * O chefe anulou parte da magia de Ana.
+```
+
+</details>
+
 ## The game
 
 - Eight classes, each with its own attributes, weapons and spells
@@ -17,6 +34,19 @@ The interface is in Portuguese.
 - Attack, cast a spell, change weapons or, on lucky turns, use a legendary sword
 - Every player sees every move as it happens
 - The battle ends when the boss or all the heroes fall, and the next hero to enter starts another
+
+| Class | Life | Mana | Good at |
+| --- | --- | --- | --- |
+| Guerreiro (warrior) | 4000 | 30 | Weapons and armor |
+| Ladrão (thief) | 2800 | 50 | Dodging, with the widest choice of weapons |
+| Mago (mage) | 2500 | 100 | Magic, with six spells, two of them for healing |
+| Paladino (paladin) | 3200 | 80 | A bit of everything, healing included |
+| Animal | 3200 | 30 | Armor and the Bio spell |
+| Troll | 2800 | 20 | Strength and armor |
+| Dragão (dragon) | 3000 | 40 | Strength and a powerful fire spell |
+| Zumbi (zombie) | 2500 | 20 | Resisting magic |
+
+Up to 32 heroes fight at once.
 
 ## Running it
 
