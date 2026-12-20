@@ -4,104 +4,102 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.LongSupplier;
 
 /**
  * Heroes against one boss. Every rule is here, so players only say what they want to do.
  *
- * <p>Each player has a thread, and all of them call this object. One lock guards the whole battle:
- * a turn changes the boss and the hero together, and nobody can see or change half of it.
+ * <p>There is no lock and no clock: one thread owns a battle and says what time it is. With the same
+ * dice and the same moves, the same battle happens again.
  */
 public final class Battle {
 
-    /** Receives what happened. Called with the lock held, so it must return at once. */
-    @FunctionalInterface
-    public interface Listener {
-        void onUpdate(BattleView view, List<String> news);
-    }
-
+    /** The life of the boss for each hero. With a fixed life, a group would always win. */
     public static final int BOSS_LIFE = 10_000;
-    public static final long TURN_MILLIS = 1_500;
-    public static final int MAX_HEROES = 32;
+    public static final int MAX_HEROES = 8;
     public static final int MAX_NAME_LENGTH = 20;
 
     private static final int MANA_PER_TURN = 10;
 
     private final Dice dice;
-    private final LongSupplier clock;
-    private final List<Listener> listeners = new CopyOnWriteArrayList<>();
+    private final long turnMillis;
     private final Map<Integer, Hero> heroes = new LinkedHashMap<>();
-    private final List<String> news = new ArrayList<>();
+    private final List<Event> events = new ArrayList<>();
     private BattleView.Phase phase = BattleView.Phase.WAITING;
     private int bossLife = BOSS_LIFE;
-    private int lastId;
+    private int bossMaxLife = BOSS_LIFE;
 
     /**
-     * @param clock the time in milliseconds, from any starting point
+     * @param turnMillis how long a hero waits between two turns
      */
-    public Battle(Dice dice, LongSupplier clock) {
+    public Battle(Dice dice, long turnMillis) {
         this.dice = dice;
-        this.clock = clock;
+        this.turnMillis = turnMillis;
     }
 
-    /** Adds a listener and returns the battle as it is, with no update lost in between. */
-    public synchronized BattleView listen(Listener listener) {
-        listeners.add(listener);
-        return view();
+    public BattleView view() {
+        return new BattleView(phase, bossLife, bossMaxLife, heroes.values().stream().map(Hero::view).toList());
     }
 
-    public void ignore(Listener listener) {
-        listeners.remove(listener);
-    }
-
-    public synchronized BattleView view() {
-        return new BattleView(phase, bossLife, heroes.values().stream().map(Hero::view).toList());
-    }
-
-    /** Puts a hero in the battle and returns its id. Starts a new battle when there is none. */
-    public synchronized int join(String name, HeroClass heroClass) {
-        String clean = cleanName(name);
-        if (phase != BattleView.Phase.FIGHTING) {
-            heroes.clear();
-            bossLife = BOSS_LIFE;
-            phase = BattleView.Phase.FIGHTING;
-            news.add("O chefe apareceu, com " + BOSS_LIFE + " de vida!");
+    /**
+     * Puts a hero in the battle. The first one starts it.
+     *
+     * @param id a number that no other hero of this battle has had
+     * @param ally whether the server plays this hero
+     */
+    public List<Event> join(int id, String name, HeroClass heroClass, boolean ally) {
+        if (phase.over()) {
+            throw new RefusedException("A batalha terminou.");
         }
+        String clean = cleanName(name);
         if (heroes.size() >= MAX_HEROES) {
-            throw new RefusedException("A batalha está cheia.");
+            throw new RefusedException("A sala está cheia.");
         }
         if (heroes.values().stream().anyMatch(h -> h.name.equalsIgnoreCase(clean))) {
             throw new RefusedException("Já há um herói com esse nome.");
         }
-        Hero hero = new Hero(++lastId, clean, heroClass);
+        boolean first = phase == BattleView.Phase.WAITING;
+        if (first) {
+            phase = BattleView.Phase.FIGHTING;
+            tell(Event.Type.START, null, "O chefe apareceu, com " + BOSS_LIFE + " de vida!");
+        }
+        Hero hero = new Hero(id, clean, heroClass, ally);
         hero.legendaryReady = dice.chance(20);
-        heroes.put(hero.id, hero);
-        news.add(clean + " (" + heroClass.label() + ") entrou na batalha!");
-        publish();
-        return hero.id;
+        heroes.put(id, hero);
+        tell(Event.Type.JOIN, hero, clean + " (" + heroClass.label() + ") entrou na batalha!");
+        if (!first) {
+            int more = resizeBoss(bossMaxLife + BOSS_LIFE);
+            tell(Event.Type.BOSS_GROWS, null, "", more, false,
+                    "O chefe ficou mais forte: mais " + more + " de vida.");
+        }
+        return takeEvents();
     }
 
-    /** Takes a hero out. Does nothing when it is no longer there. */
-    public synchronized void leave(int heroId) {
+    /** Takes a hero out. Does nothing when it is not there or the battle is over. */
+    public List<Event> leave(int heroId) {
+        if (phase.over() || !heroes.containsKey(heroId)) {
+            return List.of();
+        }
         Hero hero = heroes.remove(heroId);
-        if (hero == null) {
-            return;
-        }
-        news.add(hero.name + " saiu da batalha.");
-        if (phase == BattleView.Phase.FIGHTING) {
-            if (heroes.isEmpty()) {
-                phase = BattleView.Phase.WAITING;
-                bossLife = BOSS_LIFE;
-            } else {
-                loseWhenAllFell();
+        tell(Event.Type.LEAVE, hero, hero.name + " saiu da batalha.");
+        if (!heroes.isEmpty()) {
+            // A fallen hero has already had its part in the battle.
+            if (hero.alive()) {
+                int less = -resizeBoss(bossMaxLife - BOSS_LIFE);
+                tell(Event.Type.BOSS_SHRINKS, null, "", less, false,
+                        "O chefe ficou mais fraco: menos " + less + " de vida.");
             }
+            loseWhenAllFell();
         }
-        publish();
+        return takeEvents();
     }
 
-    /** One turn: the hero acts and, if it survives, the boss strikes back at that hero. */
-    public synchronized void act(int heroId, Action action) {
+    /**
+     * One turn: the hero acts and, if the boss survives, it strikes back at that hero. A refused
+     * move changes nothing and does not use the dice.
+     *
+     * @param now the time in milliseconds, from any starting point
+     */
+    public List<Event> act(int heroId, Action action, long now) {
         Hero hero = heroes.get(heroId);
         if (phase != BattleView.Phase.FIGHTING || hero == null) {
             throw new RefusedException("A batalha terminou. Escolha um herói para jogar de novo.");
@@ -109,36 +107,44 @@ public final class Battle {
         if (!hero.alive()) {
             throw new RefusedException("Seu herói caiu. Espere o fim da batalha.");
         }
-        long now = clock.getAsLong();
         if (now < hero.nextTurnAt) {
             throw new RefusedException("Calma! Espere seu próximo turno.");
         }
 
-        if (action instanceof Action.Attack) {
-            attack(hero);
-        } else if (action instanceof Action.Cast cast) {
-            cast(hero, cast.spell());
-        } else if (action instanceof Action.Equip equip) {
-            equip(hero, equip.weapon());
-        } else {
-            legendary(hero);
+        switch (action) {
+            case Action.Attack() -> attack(hero);
+            case Action.Cast(Spell spell) -> cast(hero, spell);
+            case Action.Equip(Weapon weapon) -> equip(hero, weapon);
+            case Action.Legendary() -> legendary(hero);
         }
 
-        hero.nextTurnAt = now + TURN_MILLIS;
+        hero.nextTurnAt = now + turnMillis;
         hero.legendaryReady = dice.chance(20);
         if (bossLife == 0) {
             phase = BattleView.Phase.WON;
-            news.add("CHEFE DERROTADO! Parabéns, heróis!");
+            tell(Event.Type.WON, null, "CHEFE DERROTADO! Parabéns, heróis!");
         } else {
             bossTurn(hero);
             loseWhenAllFell();
         }
-        publish();
+        return takeEvents();
+    }
+
+    /**
+     * Keeps the same part of the life, so that entering and leaving again changes nothing. Returns
+     * the difference.
+     */
+    private int resizeBoss(int newMaxLife) {
+        int before = bossLife;
+        bossLife = Math.max(1, (int) ((long) bossLife * newMaxLife / bossMaxLife));
+        bossMaxLife = newMaxLife;
+        return bossLife - before;
     }
 
     private void attack(Hero hero) {
         int damage = dice.between(hero.weapon.minDamage(), hero.weapon.maxDamage());
-        strike(hero, hero.weapon.label(), plus(damage, hero.strength), 30);
+        strike(hero, hero.weapon.name(), hero.weapon.label(), plus(damage, hero.strength), 30,
+                false);
         hero.recoverMana(MANA_PER_TURN);
     }
 
@@ -153,11 +159,11 @@ public final class Battle {
         if (spell.healing()) {
             int before = hero.life;
             hero.heal(spell.power());
-            news.add(
-                    hero.name + " usou " + spell.label() + " e recuperou " + (hero.life - before)
-                            + " de vida.");
+            int healed = hero.life - before;
+            tell(Event.Type.HERO_HEAL, hero, spell.name(), healed, false,
+                    hero.name + " usou " + spell.label() + " e recuperou " + healed + " de vida.");
         } else {
-            strike(hero, spell.label(), plus(spell.power(), hero.magic), 30);
+            strike(hero, spell.name(), spell.label(), plus(spell.power(), hero.magic), 30, false);
         }
     }
 
@@ -170,7 +176,8 @@ public final class Battle {
         }
         hero.weapon = weapon;
         hero.recoverMana(MANA_PER_TURN);
-        news.add(hero.name + " equipou " + weapon.label() + ".");
+        tell(Event.Type.EQUIP, hero, weapon.name(), 0, false,
+                hero.name + " equipou " + weapon.label() + ".");
     }
 
     private void legendary(Hero hero) {
@@ -178,52 +185,61 @@ public final class Battle {
             throw new RefusedException("O Voto Solene de Bul-Kathos não está disponível agora.");
         }
         int damage = dice.between(500, 900);
-        if (dice.chance(30)) {
-            damage *= 2;
-            news.add("ACERTO CRÍTICO de " + hero.name + "!");
-        }
-        strike(hero, "Voto Solene de Bul-Kathos", plus(damage, hero.strength), 20);
+        boolean critical = dice.chance(30);
+        strike(hero, "LEGENDARY", "Voto Solene de Bul-Kathos",
+                plus(critical ? damage * 2 : damage, hero.strength), 20, critical);
     }
 
-    private void strike(Hero hero, String how, int damage, int dodgeChance) {
+    private void strike(
+            Hero hero, String with, String label, int damage, int dodgeChance, boolean critical) {
         if (dice.chance(dodgeChance)) {
-            news.add("O chefe esquivou do ataque de " + hero.name + " (" + how + ").");
+            tell(Event.Type.BOSS_DODGE, hero, with, 0, false,
+                    "O chefe esquivou do ataque de " + hero.name + " (" + label + ").");
             return;
         }
-        bossLife = Math.max(0, bossLife - damage);
-        news.add(hero.name + " causou " + damage + " de dano com " + how + ".");
+        int taken = Math.min(bossLife, damage);
+        bossLife -= taken;
+        tell(Event.Type.BOSS_HURT, hero, with, taken, critical,
+                hero.name + " causou " + taken + " de dano com " + label
+                        + (critical ? " (crítico)." : "."));
         if (bossLife > 0 && dice.chance(40)) {
-            int before = bossLife;
-            bossLife = Math.min(BOSS_LIFE, bossLife + dice.between(0, 1000));
-            if (bossLife > before) {
-                news.add("O chefe recuperou " + (bossLife - before) + " de vida.");
+            int healed = Math.min(bossMaxLife - bossLife, dice.between(0, 1000));
+            if (healed > 0) {
+                bossLife += healed;
+                tell(Event.Type.BOSS_HEAL, null, "", healed, false,
+                        "O chefe recuperou " + healed + " de vida.");
             }
         }
     }
 
     private void bossTurn(Hero hero) {
+        int armor = hero.heroClass.armor();
         switch (dice.between(1, 6)) {
-            case 1 -> bossHit(hero, "Fúria do Dragão", 400, 600, hero.heroClass.armor());
-            case 2 -> bossHit(hero, "Rabo Chicote", 350, 600, hero.heroClass.armor());
-            case 3 -> bossHit(hero, "Tempestade de Fogo", 400, 1000, hero.heroClass.resistance());
+            case 1 -> bossHit(hero, "FURIA", "Fúria do Dragão", 400, 600, armor);
+            case 2 -> bossHit(hero, "CHICOTE", "Rabo Chicote", 350, 600, armor);
+            case 3 -> bossHit(hero, "FOGO", "Tempestade de Fogo", 400, 1000,
+                    hero.heroClass.resistance());
             case 4 -> {
                 hero.strength = Math.max(0, hero.strength - dice.between(1, 5));
-                news.add("O chefe enfraqueceu " + hero.name + ": menos força física.");
+                tell(Event.Type.HERO_CURSED, hero,
+                        "O chefe enfraqueceu " + hero.name + ": menos força física.");
             }
             case 5 -> {
                 hero.mana = Math.max(0, hero.mana - dice.between(2, 5));
-                news.add("O chefe roubou mana de " + hero.name + ".");
+                tell(Event.Type.HERO_CURSED, hero, "O chefe roubou mana de " + hero.name + ".");
             }
             default -> {
                 hero.magic = Math.max(0, hero.magic - dice.between(1, 3));
-                news.add("O chefe anulou parte da magia de " + hero.name + ".");
+                tell(Event.Type.HERO_CURSED, hero,
+                        "O chefe anulou parte da magia de " + hero.name + ".");
             }
         }
     }
 
-    private void bossHit(Hero hero, String how, int min, int max, int blocked) {
+    private void bossHit(Hero hero, String with, String label, int min, int max, int blocked) {
         if (dice.chance(hero.heroClass.agility() / 2)) {
-            news.add(hero.name + " esquivou de " + how + "!");
+            tell(Event.Type.HERO_DODGE, hero, with, 0, false,
+                    hero.name + " esquivou de " + label + "!");
             return;
         }
         int damage = dice.between(min, max);
@@ -231,30 +247,36 @@ public final class Battle {
         if (critical) {
             damage *= 2;
         }
-        damage -= damage * blocked / 100;
+        damage = Math.min(hero.life, damage - damage * blocked / 100);
         hero.hurt(damage);
-        news.add(
-                "O chefe usou " + how + " e causou " + damage + " de dano em " + hero.name
+        tell(Event.Type.HERO_HURT, hero, with, damage, critical,
+                "O chefe usou " + label + " e causou " + damage + " de dano em " + hero.name
                         + (critical ? " (crítico)." : "."));
         if (!hero.alive()) {
-            news.add(hero.name + " caiu em batalha!");
+            tell(Event.Type.HERO_DOWN, hero, hero.name + " caiu em batalha!");
         }
     }
 
     private void loseWhenAllFell() {
         if (heroes.values().stream().noneMatch(Hero::alive)) {
             phase = BattleView.Phase.LOST;
-            news.add("Todos os heróis caíram. O chefe venceu.");
+            tell(Event.Type.LOST, null, "Todos os heróis caíram. O chefe venceu.");
         }
     }
 
-    private void publish() {
-        List<String> latest = List.copyOf(news);
-        news.clear();
-        BattleView view = view();
-        for (Listener listener : listeners) {
-            listener.onUpdate(view, latest);
-        }
+    private void tell(Event.Type type, Hero hero, String text) {
+        tell(type, hero, "", 0, false, text);
+    }
+
+    private void tell(
+            Event.Type type, Hero hero, String with, int amount, boolean critical, String text) {
+        events.add(new Event(type, hero == null ? 0 : hero.id, with, amount, critical, text));
+    }
+
+    private List<Event> takeEvents() {
+        List<Event> taken = List.copyOf(events);
+        events.clear();
+        return taken;
     }
 
     private static int plus(int value, int percent) {

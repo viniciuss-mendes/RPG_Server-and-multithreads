@@ -4,45 +4,45 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.Closeable;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import rpg.game.Action;
 import rpg.game.Battle;
-import rpg.game.BattleView;
 import rpg.game.HeroClass;
-import rpg.game.HeroView;
 import rpg.game.RefusedException;
 import rpg.game.Spell;
 import rpg.game.Weapon;
+import rpg.room.Json;
+import rpg.room.Lobby;
+import rpg.room.Moment;
+import rpg.room.People;
+import rpg.room.Replay;
+import rpg.room.Room;
+import rpg.room.Watcher;
 
 /**
- * The same battle in the browser. Moves arrive as forms, and what happens goes out as server-sent
- * events, each page on a thread of its own.
+ * The rooms in the browser. Moves arrive as forms, and what happens goes out as server-sent events,
+ * each page on a thread of its own.
  */
 public final class WebServer implements Closeable {
 
     private static final int MAX_FORM_BYTES = 1_000;
-    private static final int MAX_STREAMS = 128;
+    private static final int MAX_STREAMS = 5_000;
     private static final int MAX_WAITING = 200;
     private static final String COOKIE = "rpg_hero";
     private static final String PAGE_POLICY =
@@ -50,12 +50,6 @@ public final class WebServer implements Closeable {
                     + " connect-src 'self'; base-uri 'none'; form-action 'none';"
                     + " frame-ancestors 'none'";
 
-    private static final Map<String, String> FILES =
-            Map.of(
-                    "/", "index.html",
-                    "/app.js", "app.js",
-                    "/style.css", "style.css",
-                    "/icon.svg", "icon.svg");
     private static final Map<String, String> TYPES =
             Map.of(
                     "html", "text/html; charset=utf-8",
@@ -63,43 +57,45 @@ public final class WebServer implements Closeable {
                     "css", "text/css; charset=utf-8",
                     "svg", "image/svg+xml");
 
-    /** A hero played in a browser, for as long as a page shows it. */
-    private static final class Player {
-        final int heroId;
-        int pages;
-        int visits;
+    static {
+        // Limits of the HTTP server of the JDK, which by default has none. They can only be given as
+        // system properties, before the first server is created.
+        property("jdk.httpserver.maxConnections", "12000");
+        // Seconds for a request to arrive whole, so that a slow one does not hold a connection.
+        property("sun.net.httpserver.maxReqTime", "10");
+        property("sun.net.httpserver.maxIdleConnections", "6000");
+        // Without this, small answers wait for the acknowledgement of the previous packet.
+        property("sun.net.httpserver.nodelay", "true");
+    }
 
-        Player(int heroId) {
-            this.heroId = heroId;
+    private static void property(String name, String value) {
+        if (System.getProperty(name) == null) {
+            System.setProperty(name, value);
         }
     }
 
-    private record Update(BattleView view, List<String> news) {}
-
-    private final Battle battle;
+    private final Lobby lobby;
     private final HttpServer server;
-    private final long leaveAfterMillis;
-    private final ExecutorService threads = Executors.newCachedThreadPool();
-    private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
-    private final Map<String, Player> players = new ConcurrentHashMap<>();
-    private final Semaphore streams = new Semaphore(MAX_STREAMS);
-    private final SecureRandom random = new SecureRandom();
+    private final ExecutorService threads;
+    private final Semaphore streams;
+    private final int maxStreams;
 
     /**
      * @param port the port, or 0 for any that is free
      */
-    public WebServer(Battle battle, InetAddress address, int port) throws IOException {
-        this(battle, address, port, 10_000);
+    public WebServer(Lobby lobby, InetAddress address, int port) throws IOException {
+        this(lobby, address, port, MAX_STREAMS);
     }
 
-    /**
-     * @param leaveAfterMillis how long a hero stays after its page closes, so that reloading works
-     */
-    WebServer(Battle battle, InetAddress address, int port, long leaveAfterMillis)
-            throws IOException {
-        this.battle = battle;
-        this.leaveAfterMillis = leaveAfterMillis;
-        server = HttpServer.create(new InetSocketAddress(address, port), 0);
+    WebServer(Lobby lobby, InetAddress address, int port, int maxStreams) throws IOException {
+        this.lobby = lobby;
+        this.maxStreams = maxStreams;
+        streams = new Semaphore(maxStreams);
+        // Never a pool: a page that is too slow has its thread interrupted, and a thread that was
+        // used again could already be serving someone else.
+        threads = Executors.newThreadPerTaskExecutor(lobby.settings().threads());
+        // The default queue has 50 places, and people who arrive together would be turned away.
+        server = HttpServer.create(new InetSocketAddress(address, port), 1_000);
         server.setExecutor(threads);
         server.createContext("/", this::handle);
     }
@@ -116,18 +112,25 @@ public final class WebServer implements Closeable {
     public void close() {
         server.stop(0);
         threads.shutdownNow();
-        timer.shutdownNow();
     }
 
     private void handle(HttpExchange http) throws IOException {
         try (http) {
-            String route = http.getRequestMethod() + " " + http.getRequestURI().getPath();
+            String method = http.getRequestMethod();
+            String route = method + " " + http.getRequestURI().getPath();
             try {
+                if (method.equals("POST")) {
+                    refuseOtherSites(http);
+                }
                 switch (route) {
-                    case "GET /api/classes" -> sendJson(http, 200, classes());
+                    case "GET /api/classes" -> sendJson(http, 200, Catalog.classes());
+                    case "GET /api/lobby" -> sendJson(http, 200, lobbyNow(http));
+                    case "GET /api/status" -> sendJson(http, 200, status());
                     case "GET /api/events" -> stream(http);
+                    case "GET /api/replay" -> replay(http);
                     case "POST /api/heroes" -> join(http);
                     case "POST /api/actions" -> act(http);
+                    case "POST /api/leave" -> leave(http);
                     default -> sendFile(http, route);
                 }
             } catch (RefusedException e) {
@@ -138,28 +141,73 @@ public final class WebServer implements Closeable {
         }
     }
 
+    /** Any page on the internet can send a form to this computer. Browsers say where it is from. */
+    private static void refuseOtherSites(HttpExchange http) {
+        String origin = http.getRequestHeaders().getFirst("Origin");
+        String host = http.getRequestHeaders().getFirst("Host");
+        if (origin != null && !origin.equals("http://" + host)
+                && !origin.equals("https://" + host)) {
+            throw new IllegalArgumentException("Another site");
+        }
+    }
+
+    private Map<String, Object> lobbyNow(HttpExchange http) {
+        Map<String, Object> json = new LinkedHashMap<>();
+        json.put("rooms", lobby.rooms().stream().limit(50).map(room -> Map.of(
+                "code", room.code(),
+                "phase", room.phase(),
+                "bossLife", room.bossLife(),
+                "bossMaxLife", room.bossMaxLife(),
+                "heroes", room.heroes(),
+                "maxHeroes", Battle.MAX_HEROES)).toList());
+        json.put("replays", lobby.replays().stream().map(Replay::summary).toList());
+        json.put("yours", lobby.roomOf(token(http)).map(Room::code).orElse(null));
+        return json;
+    }
+
+    /** What the load test and a curious visitor want to know about the threads. */
+    private Map<String, Object> status() {
+        Runtime runtime = Runtime.getRuntime();
+        Map<String, Object> json = new LinkedHashMap<>();
+        json.put("rooms", lobby.rooms().size());
+        json.put("pages", maxStreams - streams.availablePermits());
+        json.put("moves", lobby.moves());
+        // Virtual threads are not counted here.
+        json.put("systemThreads", ManagementFactory.getThreadMXBean().getThreadCount());
+        json.put("heapMb", (runtime.totalMemory() - runtime.freeMemory()) >> 20);
+        return json;
+    }
+
+    private void replay(HttpExchange http) throws IOException {
+        String id = query(http).getOrDefault("id", "");
+        for (Replay replay : lobby.replays()) {
+            if (replay.id().equals(id)) {
+                send(http, 200, "application/json; charset=utf-8",
+                        replay.json().getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+        }
+        sendJson(http, 404, Map.of("error", "Essa batalha não está mais guardada."));
+    }
+
     private void join(HttpExchange http) throws IOException {
         Map<String, String> form = readForm(http);
         HeroClass heroClass = HeroClass.valueOf(form.getOrDefault("class", ""));
-        Player current = players.get(token(http));
-        if (current != null && battle.view().phase() == BattleView.Phase.FIGHTING
-                && battle.view().hero(current.heroId).isPresent()) {
-            throw new RefusedException("Você já tem um herói nesta batalha.");
-        }
-        Player player = new Player(battle.join(form.getOrDefault("name", ""), heroClass));
-        byte[] secret = new byte[16];
-        random.nextBytes(secret);
-        String token = HexFormat.of().formatHex(secret);
-        players.put(token, player);
-        leaveLater(token, player);
+        String name = form.getOrDefault("name", "");
+        String code = form.getOrDefault("room", "");
+        Lobby.Ticket ticket =
+                code.isEmpty()
+                        ? lobby.create(token(http),
+                                Integer.parseInt(form.getOrDefault("allies", "0")), name, heroClass)
+                        : lobby.join(token(http), code, name, heroClass);
         http.getResponseHeaders()
-                .add("Set-Cookie", COOKIE + "=" + token + "; Path=/; HttpOnly; SameSite=Strict");
-        sendJson(http, 201, Map.of("id", player.heroId));
+                .add("Set-Cookie",
+                        COOKIE + "=" + ticket.token() + "; Path=/; HttpOnly; SameSite=Strict");
+        sendJson(http, 201, Map.of("id", ticket.heroId(), "room", ticket.room().code()));
     }
 
     private void act(HttpExchange http) throws IOException {
         Map<String, String> form = readForm(http);
-        Player player = players.get(token(http));
         String option = form.getOrDefault("option", "");
         Action action =
                 switch (form.getOrDefault("action", "")) {
@@ -169,138 +217,88 @@ public final class WebServer implements Closeable {
                     case "legendary" -> new Action.Legendary();
                     default -> throw new IllegalArgumentException();
                 };
-        // No hero has the id 0, and the battle says what to do about that.
-        battle.act(player == null ? 0 : player.heroId, action);
+        String token = token(http);
+        Room room = lobby.roomOf(token)
+                .orElseThrow(() -> new RefusedException("Entre em uma sala para jogar."));
+        room.act(token, action);
         sendJson(http, 200, Map.of());
     }
 
-    /** Sends the battle now and after each change, until the page closes. */
+    private void leave(HttpExchange http) throws IOException {
+        String token = token(http);
+        lobby.roomOf(token).ifPresent(room -> room.leave(token));
+        sendJson(http, 200, Map.of());
+    }
+
+    /** Leaves what happens in a queue, ready to be sent. The room calls it and must not wait. */
+    private static final class Page implements Watcher {
+        private final BlockingQueue<String> waiting = new LinkedBlockingQueue<>(MAX_WAITING);
+        private final Thread writer = Thread.currentThread();
+        private final long turnMillis;
+
+        Page(long turnMillis) {
+            this.turnMillis = turnMillis;
+        }
+
+        @Override
+        public void onWelcome(Room.Welcome welcome) {
+            push("event: hello\ndata: {\"you\":" + welcome.heroId() + ",\"turnMillis\":" + turnMillis
+                    + ",\"people\":"
+                    + describe(welcome.people()) + ",\"moment\":" + welcome.json() + "}\n\n");
+        }
+
+        @Override
+        public void onMoment(Moment moment, String json) {
+            push("data: " + json + "\n\n");
+        }
+
+        @Override
+        public void onPeople(People people) {
+            push("event: people\ndata: " + describe(people) + "\n\n");
+        }
+
+        private void push(String event) {
+            if (!waiting.offer(event)) {
+                // Too far behind. The browser connects again and gets the whole picture.
+                writer.interrupt();
+            }
+        }
+
+        private static String describe(People people) {
+            return Json.write(Map.of("watching", people.watching(), "away", people.away()));
+        }
+    }
+
+    /** Sends a room as it is now and after each change, until the page closes. */
     private void stream(HttpExchange http) throws IOException {
+        Room room = lobby.room(query(http).getOrDefault("room", "")).orElse(null);
+        if (room == null) {
+            sendJson(http, 404, Map.of("error", "Essa sala não existe mais."));
+            return;
+        }
         if (!streams.tryAcquire()) {
             sendJson(http, 503, Map.of("error", "O servidor está cheio."));
             return;
         }
-        String token = token(http);
-        Player player = players.get(token);
-        BlockingQueue<Update> updates = new LinkedBlockingQueue<>(MAX_WAITING);
-        Thread self = Thread.currentThread();
-        Battle.Listener listener =
-                (view, news) -> {
-                    if (!updates.offer(new Update(view, news))) {
-                        // Too far behind. The browser connects again and gets the whole picture.
-                        self.interrupt();
-                    }
-                };
-        if (player != null) {
-            synchronized (player) {
-                player.pages++;
-                player.visits++;
-            }
-        }
+        Page page = new Page(lobby.settings().turnMillis());
         try {
-            updates.add(new Update(battle.listen(listener), List.of()));
+            room.watch(token(http), page);
             http.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
             http.getResponseHeaders().set("Cache-Control", "no-store");
             http.sendResponseHeaders(200, 0);
             OutputStream out = http.getResponseBody();
             while (true) {
                 // Without news, a comment finds out whether the page is still there.
-                Update update = updates.poll(2, TimeUnit.SECONDS);
-                String event =
-                        update == null
-                                ? ":\n\n"
-                                : "data: " + Json.write(describe(update, player)) + "\n\n";
-                out.write(event.getBytes(StandardCharsets.UTF_8));
+                String event = page.waiting.poll(2, TimeUnit.SECONDS);
+                out.write((event == null ? ":\n\n" : event).getBytes(StandardCharsets.UTF_8));
                 out.flush();
             }
         } catch (InterruptedException e) {
             // Closing, or the page was too slow.
         } finally {
-            battle.ignore(listener);
+            room.unwatch(page);
             streams.release();
-            if (player != null) {
-                synchronized (player) {
-                    player.pages--;
-                }
-                leaveLater(token, player);
-            }
         }
-    }
-
-    /** Takes the hero out if no page has shown it by then. */
-    private void leaveLater(String token, Player player) {
-        int visits;
-        synchronized (player) {
-            visits = player.visits;
-        }
-        if (timer.isShutdown()) {
-            return;
-        }
-        timer.schedule(
-                () -> {
-                    synchronized (player) {
-                        if (player.pages > 0 || player.visits != visits) {
-                            return;
-                        }
-                    }
-                    players.remove(token);
-                    battle.leave(player.heroId);
-                },
-                leaveAfterMillis,
-                TimeUnit.MILLISECONDS);
-    }
-
-    private static Map<String, Object> describe(Update update, Player player) {
-        Map<String, Object> event = new LinkedHashMap<>();
-        event.put("phase", update.view().phase().name());
-        event.put("bossLife", update.view().bossLife());
-        event.put("bossMaxLife", Battle.BOSS_LIFE);
-        event.put("turnMillis", Battle.TURN_MILLIS);
-        event.put("you", player == null ? null : player.heroId);
-        event.put("heroes", update.view().heroes().stream().map(WebServer::describe).toList());
-        event.put("news", update.news());
-        return event;
-    }
-
-    private static Map<String, Object> describe(HeroView hero) {
-        return Map.of(
-                "id", hero.id(),
-                "name", hero.name(),
-                "class", hero.heroClass().name(),
-                "life", hero.life(),
-                "mana", hero.mana(),
-                "weapon", hero.weapon().name(),
-                "legendary", hero.legendaryReady());
-    }
-
-    private static List<Object> classes() {
-        List<Object> classes = new ArrayList<>();
-        for (HeroClass c : HeroClass.values()) {
-            Map<String, Object> entry = new LinkedHashMap<>();
-            entry.put("id", c.name());
-            entry.put("label", c.label());
-            entry.put("life", c.life());
-            entry.put("mana", c.mana());
-            entry.put("strength", c.strength());
-            entry.put("magic", c.magic());
-            entry.put("armor", c.armor());
-            entry.put("resistance", c.resistance());
-            entry.put("agility", c.agility());
-            entry.put(
-                    "weapons",
-                    c.weapons().stream()
-                            .map(w -> Map.of("id", w.name(), "label", w.label(),
-                                    "min", w.minDamage(), "max", w.maxDamage()))
-                            .toList());
-            entry.put(
-                    "spells",
-                    c.spells().stream()
-                            .map(s -> Map.of("id", s.name(), "label", s.label(), "cost", s.cost(),
-                                    "power", s.power(), "healing", s.healing()))
-                            .toList());
-            classes.add(entry);
-        }
-        return classes;
     }
 
     private static String token(HttpExchange http) {
@@ -313,13 +311,22 @@ public final class WebServer implements Closeable {
                 .orElse("");
     }
 
+    private static Map<String, String> query(HttpExchange http) {
+        String query = http.getRequestURI().getRawQuery();
+        return query == null ? Map.of() : decode(query);
+    }
+
     private static Map<String, String> readForm(HttpExchange http) throws IOException {
         byte[] body = http.getRequestBody().readNBytes(MAX_FORM_BYTES + 1);
         if (body.length > MAX_FORM_BYTES) {
             throw new IllegalArgumentException("Form too long");
         }
+        return decode(new String(body, StandardCharsets.UTF_8));
+    }
+
+    private static Map<String, String> decode(String pairs) {
         Map<String, String> form = new HashMap<>();
-        for (String pair : new String(body, StandardCharsets.UTF_8).split("&")) {
+        for (String pair : pairs.split("&")) {
             String[] parts = pair.split("=", 2);
             if (parts.length == 2) {
                 form.put(parts[0], URLDecoder.decode(parts[1], StandardCharsets.UTF_8));
@@ -330,16 +337,13 @@ public final class WebServer implements Closeable {
 
     /** Only the files of the list, so no path can reach anything else. */
     private static void sendFile(HttpExchange http, String route) throws IOException {
-        String file = route.startsWith("GET ") ? FILES.get(route.substring(4)) : null;
-        if (file == null) {
+        String file = route.equals("GET /") ? "index.html" : route.replace("GET /", "");
+        if (!PageFiles.NAMES.contains(file)) {
             sendJson(http, 404, Map.of("error", "Não encontrado."));
             return;
         }
-        try (InputStream content = WebServer.class.getResourceAsStream("/web/" + file)) {
-            http.getResponseHeaders().set("Content-Security-Policy", PAGE_POLICY);
-            send(http, 200, TYPES.get(file.substring(file.indexOf('.') + 1)),
-                    content.readAllBytes());
-        }
+        http.getResponseHeaders().set("Content-Security-Policy", PAGE_POLICY);
+        send(http, 200, TYPES.get(file.substring(file.indexOf('.') + 1)), PageFiles.read(file));
     }
 
     private static void sendJson(HttpExchange http, int status, Object body) throws IOException {

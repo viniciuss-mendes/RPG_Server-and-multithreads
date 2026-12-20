@@ -6,10 +6,11 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * Sends lines to one player from a thread of its own, so that a slow connection holds back neither
- * the battle nor the other players. One that falls too far behind is disconnected.
+ * the room nor the other players. One that falls too far behind is disconnected.
  */
 final class Outbox {
 
@@ -21,10 +22,10 @@ final class Outbox {
     private final BlockingQueue<String> lines = new LinkedBlockingQueue<>(MAX_WAITING);
     private final Thread writer;
 
-    Outbox(Socket socket) throws IOException {
+    Outbox(Socket socket, ThreadFactory threads) throws IOException {
         this.socket = socket;
         out = socket.getOutputStream();
-        writer = new Thread(this::write, "writer-" + socket.getPort());
+        writer = threads.newThread(this::write);
         writer.start();
     }
 

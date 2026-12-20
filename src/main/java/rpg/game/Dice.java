@@ -1,6 +1,6 @@
 package rpg.game;
 
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.SplittableRandom;
 
 /** Where the luck comes from. Tests replace it to know what will happen. */
 @FunctionalInterface
@@ -14,7 +14,9 @@ public interface Dice {
         return between(1, 100) <= percent;
     }
 
-    static Dice random() {
-        return (min, max) -> ThreadLocalRandom.current().nextInt(min, max + 1);
+    /** The same seed always gives the same luck, which is what makes a replay possible. */
+    static Dice seeded(long seed) {
+        SplittableRandom random = new SplittableRandom(seed);
+        return (min, max) -> random.nextInt(min, max + 1);
     }
 }

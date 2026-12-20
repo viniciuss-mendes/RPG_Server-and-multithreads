@@ -3,45 +3,62 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Jogo de RPG para várias pessoas contra o mesmo chefe, com servidor em Java sem frameworks.">
   <title>RPG: heróis contra o chefe</title>
-  <link rel="icon" type="image/svg+xml" href="/icon.svg">
-  <link rel="stylesheet" href="/style.css">
-  <script src="/app.js" defer></script>
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" type="module"></script>
 </head>
 <body>
+  <header>
+    <h1>Heróis contra o chefe</h1>
+    <a href="https://github.com/viniciuss-mendes/RPG_Server-and-multithreads">Código</a>
+  </header>
   <main>
-    <p id="connection" class="banner" role="alert" hidden>Sem conexão com o servidor. Tentando de novo…</p>
+    <p id="loading">Carregando…</p>
+    <p id="connection" role="alert" hidden>Sem conexão com o servidor. Tentando de novo…</p>
 
-    <section id="boss" class="card" aria-label="Chefe">
-      <div id="boss-face" aria-hidden="true">🐲</div>
-      <div class="grow">
-        <h1>O Chefe</h1>
-        <div class="bar boss-bar"><div id="boss-bar"></div></div>
-        <p id="boss-life" class="numbers"></p>
+    <section id="arena" aria-label="Batalha" hidden>
+      <div class="line" data-view="room" hidden>
+        <h2>Sala <span id="room-code"></span></h2>
+        <span id="watching"></span>
+        <button id="share" type="button">Copiar link da sala</button>
+        <button id="leave" type="button">Sair</button>
+      </div>
+      <div class="line" data-view="replay" hidden>
+        <h2>Batalha gravada</h2>
+        <a id="back" href="#">Voltar às salas</a>
+        <p id="published">O jogo precisa do servidor, que roda no seu computador. <a href="https://github.com/viniciuss-mendes/RPG_Server-and-multithreads#readme">Como jogar</a></p>
+      </div>
+      <div class="boss">
+        <span>Chefe</span>
+        <span class="bar life"><i id="boss-bar"></i></span>
+        <span id="boss-life" class="number"></span>
+      </div>
+      <div class="stage">
+        <canvas id="scene" role="img" aria-label="O chefe e os heróis"></canvas>
+        <p id="result" role="status" hidden></p>
+      </div>
+      <div class="line" data-view="replay" hidden>
+        <button id="play" type="button">Reproduzir</button>
+        <input id="position" type="range" min="0" aria-label="Momento da batalha">
+        <span id="clock" class="number"></span>
+        <button id="speed" type="button"></button>
       </div>
     </section>
 
-    <p id="result" class="banner" role="status" hidden></p>
+    <p id="error" role="alert"></p>
 
-    <form id="join" class="card">
-      <h2>Escolha seu herói</h2>
-      <label for="name">Nome</label>
-      <input id="name" name="name" required maxlength="20" autocomplete="off">
-      <fieldset>
-        <legend>Classe</legend>
-        <div id="classes"></div>
-      </fieldset>
-      <button class="primary">Entrar na batalha</button>
-    </form>
-
-    <section id="hero" class="card" aria-label="Seu herói" hidden>
+    <section id="hero" aria-labelledby="hero-title" hidden>
+      <h2 id="hero-title"></h2>
       <div id="hero-status"></div>
       <div id="actions">
+        <span class="bar turn" aria-hidden="true"><i id="turn"></i></span>
         <div class="options">
-          <button id="attack" class="primary">Atacar</button>
-          <button id="legendary" class="legendary">Voto Solene de Bul-Kathos</button>
+          <button id="attack" type="button" class="primary"></button>
+          <button id="legendary" type="button" class="legendary">Voto Solene de Bul-Kathos</button>
         </div>
-        <div id="spell-group" role="group" aria-labelledby="spells-title">
+        <div role="group" aria-labelledby="spells-title">
           <h3 id="spells-title">Magias</h3>
           <div id="spells" class="options"></div>
         </div>
@@ -52,16 +69,47 @@
       </div>
       <p id="fallen" hidden>Seu herói caiu. Espere o fim da batalha.</p>
     </section>
-    <p id="error" role="alert"></p>
 
-    <div class="columns">
-      <section class="card">
-        <h2>Heróis na batalha</h2>
+    <form id="join" hidden>
+      <h2>Escolha seu herói</h2>
+      <fieldset>
+        <legend>Classe</legend>
+        <div id="classes"></div>
+      </fieldset>
+      <section class="sheet" aria-labelledby="class-name" aria-live="polite">
+        <h3 id="class-name"></h3>
+        <dl id="stats"></dl>
+        <ul id="arsenal"></ul>
+      </section>
+      <div class="line">
+        <label>Nome <input id="name" name="name" required maxlength="20" autocomplete="off"></label>
+        <label data-view="lobby">Aliados do servidor
+          <select id="allies"><option>0</option><option>1</option><option selected>2</option><option>3</option></select>
+        </label>
+        <button class="primary" data-view="lobby">Abrir uma sala</button>
+        <button class="primary" data-view="room" hidden>Entrar nesta sala</button>
+      </div>
+    </form>
+
+    <div class="columns" data-view="lobby" hidden>
+      <section aria-labelledby="rooms-title">
+        <h2 id="rooms-title">Salas abertas</h2>
+        <ul id="rooms" class="list"></ul>
+      </section>
+      <section aria-labelledby="battles-title">
+        <h2 id="battles-title">Batalhas recentes</h2>
+        <ul id="battles" class="list"></ul>
+      </section>
+    </div>
+
+    <div id="sides" class="columns">
+      <section aria-labelledby="heroes-title">
+        <h2 id="heroes-title">Heróis</h2>
         <ul id="heroes"></ul>
       </section>
-      <section class="card">
-        <h2>Acontecimentos</h2>
-        <ol id="news" role="log" tabindex="0" aria-label="Acontecimentos"></ol>
+      <section aria-labelledby="news-title">
+        <h2 id="news-title">Acontecimentos</h2>
+        <ol id="news" tabindex="0" aria-labelledby="news-title"></ol>
       </section>
     </div>
   </main>
