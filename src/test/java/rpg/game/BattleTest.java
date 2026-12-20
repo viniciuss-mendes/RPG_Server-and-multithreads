@@ -4,36 +4,32 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static rpg.LoadedDice.CALM;
+import static rpg.LoadedDice.CRUEL;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 class BattleTest {
 
-    /** No critical hits, dodges or healing, the least damage, and the boss only takes mana. */
-    private static final Dice CALM =
-            (min, max) -> min == 1 && max == 100 ? 100 : min == 1 && max == 6 ? 5 : min;
-
-    /** The boss always lands its worst blow. */
-    private static final Dice CRUEL =
-            (min, max) -> min == 1 && max == 100 ? 26 : min == 1 && max == 6 ? 3 : max;
-
+    private static final long TURN = 1_500;
     private static final Action ATTACK = new Action.Attack();
 
-    private final AtomicLong time = new AtomicLong();
+    private long now;
 
-    private Battle battle(Dice dice) {
-        return new Battle(dice, () -> time.addAndGet(Battle.TURN_MILLIS));
+    private static Battle battle(Dice dice) {
+        return new Battle(dice, TURN);
     }
 
     private static HeroView hero(Battle battle, int id) {
         return battle.view().hero(id).orElseThrow();
+    }
+
+    /** Acts without having to wait. */
+    private List<Event> act(Battle battle, int id, Action action) {
+        now += TURN;
+        return battle.act(id, action, now);
     }
 
     private static void refused(String message, Runnable move) {
@@ -43,188 +39,190 @@ class BattleTest {
     @Test
     void theServerWorksOutTheDamage() {
         Battle battle = battle(CALM);
-        int ana = battle.join("Ana", HeroClass.GUERREIRO);
+        battle.join(1, "Ana", HeroClass.GUERREIRO, false);
 
-        battle.act(ana, ATTACK);
+        List<Event> events = act(battle, 1, ATTACK);
 
         // The club takes 180 and the warrior's strength doubles it.
         assertEquals(Battle.BOSS_LIFE - 360, battle.view().bossLife());
+        assertEquals(
+                new Event(Event.Type.BOSS_HURT, 1, "PORRETE", 360, false,
+                        "Ana causou 360 de dano com Porrete."),
+                events.get(0));
     }
 
     @Test
     void magicStrengthCountsForEverySpell() {
         Battle battle = battle(CALM);
-        int ana = battle.join("Ana", HeroClass.DRAGAO);
+        battle.join(1, "Ana", HeroClass.DRAGAO, false);
 
-        battle.act(ana, new Action.Cast(Spell.HALITO));
+        act(battle, 1, new Action.Cast(Spell.HALITO));
 
         assertEquals(Battle.BOSS_LIFE - 480, battle.view().bossLife());
-        assertEquals(40 - 12 - 2, hero(battle, ana).mana());
+        assertEquals(40 - 12 - 2, hero(battle, 1).mana());
     }
 
     @Test
     void refusedMovesCostNothing() {
         Battle battle = battle(CALM);
-        int ana = battle.join("Ana", HeroClass.TROLL);
-        battle.act(ana, new Action.Cast(Spell.INTOXICACAO));
+        battle.join(1, "Ana", HeroClass.TROLL, false);
+        act(battle, 1, new Action.Cast(Spell.INTOXICACAO));
         BattleView before = battle.view();
 
-        refused("Mana insuficiente.", () -> battle.act(ana, new Action.Cast(Spell.INTOXICACAO)));
+        refused("Mana insuficiente.",
+                () -> act(battle, 1, new Action.Cast(Spell.INTOXICACAO)));
         refused("Seu herói não conhece essa magia.",
-                () -> battle.act(ana, new Action.Cast(Spell.CURA)));
+                () -> act(battle, 1, new Action.Cast(Spell.CURA)));
         refused("Seu herói não usa essa arma.",
-                () -> battle.act(ana, new Action.Equip(Weapon.ESPADA)));
+                () -> act(battle, 1, new Action.Equip(Weapon.ESPADA)));
         refused("Você já está com essa arma.",
-                () -> battle.act(ana, new Action.Equip(Weapon.CAJADO)));
+                () -> act(battle, 1, new Action.Equip(Weapon.CAJADO)));
         refused("O Voto Solene de Bul-Kathos não está disponível agora.",
-                () -> battle.act(ana, new Action.Legendary()));
+                () -> act(battle, 1, new Action.Legendary()));
 
         assertEquals(before, battle.view());
     }
 
     @Test
     void eachHeroWaitsForItsTurn() {
-        AtomicLong now = new AtomicLong();
-        Battle battle = new Battle(CALM, now::get);
-        int ana = battle.join("Ana", HeroClass.MAGO);
-        int bruno = battle.join("Bruno", HeroClass.MAGO);
+        Battle battle = battle(CALM);
+        battle.join(1, "Ana", HeroClass.MAGO, false);
+        battle.join(2, "Bruno", HeroClass.MAGO, false);
 
-        battle.act(ana, ATTACK);
-        refused("Calma! Espere seu próximo turno.", () -> battle.act(ana, ATTACK));
-        battle.act(bruno, ATTACK);
-        now.set(Battle.TURN_MILLIS);
-        battle.act(ana, ATTACK);
+        battle.act(1, ATTACK, 0);
+        refused("Calma! Espere seu próximo turno.", () -> battle.act(1, ATTACK, TURN - 1));
+        battle.act(2, ATTACK, TURN - 1);
+        battle.act(1, ATTACK, TURN);
     }
 
     @Test
     void lifeAndManaStayWithinTheirLimits() {
         Battle battle = battle(CALM);
-        int ana = battle.join("Ana", HeroClass.MAGO);
+        battle.join(1, "Ana", HeroClass.MAGO, false);
 
-        battle.act(ana, new Action.Cast(Spell.CURA));
-        assertEquals(HeroClass.MAGO.life(), hero(battle, ana).life());
+        act(battle, 1, new Action.Cast(Spell.CURA));
+        assertEquals(HeroClass.MAGO.life(), hero(battle, 1).life());
         for (int i = 0; i < 5; i++) {
-            battle.act(ana, ATTACK);
+            act(battle, 1, ATTACK);
         }
-        assertEquals(HeroClass.MAGO.mana() - 2, hero(battle, ana).mana());
+        assertEquals(HeroClass.MAGO.mana() - 2, hero(battle, 1).mana());
     }
 
     @Test
-    void winsOnceAndTheNextHeroStartsAnotherBattle() {
+    void winsOnceAndThenNobodyMoves() {
         Battle battle = battle(CALM);
-        int ana = battle.join("Ana", HeroClass.GUERREIRO);
+        battle.join(1, "Ana", HeroClass.GUERREIRO, false);
+        int hurt = 0;
         while (battle.view().phase() == BattleView.Phase.FIGHTING) {
-            battle.act(ana, ATTACK);
+            hurt += act(battle, 1, ATTACK).get(0).amount();
         }
 
         assertEquals(BattleView.Phase.WON, battle.view().phase());
-        assertEquals(0, battle.view().bossLife());
-        assertThrows(RefusedException.class, () -> battle.act(ana, ATTACK));
-
-        int again = battle.join("Ana", HeroClass.MAGO);
-        assertEquals(BattleView.Phase.FIGHTING, battle.view().phase());
-        assertEquals(Battle.BOSS_LIFE, battle.view().bossLife());
-        assertEquals(List.of(again), battle.view().heroes().stream().map(HeroView::id).toList());
+        assertEquals(Battle.BOSS_LIFE, hurt, "The last blow only takes what is left");
+        assertThrows(RefusedException.class, () -> act(battle, 1, ATTACK));
+        refused("A batalha terminou.", () -> battle.join(2, "Bruno", HeroClass.MAGO, false));
+        assertEquals(List.of(), battle.leave(1));
     }
 
     @Test
     void losesWhenTheLastHeroFalls() {
         Battle battle = battle(CRUEL);
-        int ana = battle.join("Ana", HeroClass.ANIMAL);
-        int bruno = battle.join("Bruno", HeroClass.GUERREIRO);
+        battle.join(1, "Ana", HeroClass.ANIMAL, false);
+        battle.join(2, "Bruno", HeroClass.GUERREIRO, false);
 
         // 1000, doubled, with 20% blocked: 1600 for each turn. The bear stops after two.
-        battle.act(ana, ATTACK);
-        battle.act(ana, ATTACK);
-        assertFalse(hero(battle, ana).alive());
-        refused("Seu herói caiu. Espere o fim da batalha.", () -> battle.act(ana, ATTACK));
+        act(battle, 1, ATTACK);
+        act(battle, 1, ATTACK);
+        assertFalse(hero(battle, 1).alive());
+        refused("Seu herói caiu. Espere o fim da batalha.", () -> act(battle, 1, ATTACK));
         assertEquals(BattleView.Phase.FIGHTING, battle.view().phase());
 
-        battle.leave(bruno);
+        battle.leave(2);
         assertEquals(BattleView.Phase.LOST, battle.view().phase());
     }
 
     @Test
     void namesAreCleanAndUnique() {
         Battle battle = battle(CALM);
-        int ana = battle.join("  A\u001b[2Jna\n ", HeroClass.MAGO);
+        battle.join(1, "  A\u001b[2Jna\n ", HeroClass.MAGO, false);
 
-        assertEquals("A [2Jna", hero(battle, ana).name());
-        refused("Já há um herói com esse nome.", () -> battle.join("a [2JNA", HeroClass.TROLL));
-        refused("Informe um nome.", () -> battle.join(" \t", HeroClass.TROLL));
+        assertEquals("A [2Jna", hero(battle, 1).name());
+        refused("Já há um herói com esse nome.",
+                () -> battle.join(2, "a [2JNA", HeroClass.TROLL, false));
+        refused("Informe um nome.", () -> battle.join(2, " \t", HeroClass.TROLL, false));
         refused("Use um nome de até 20 caracteres.",
-                () -> battle.join("x".repeat(21), HeroClass.TROLL));
+                () -> battle.join(2, "x".repeat(21), HeroClass.TROLL, false));
     }
 
     @Test
     void aRefusedNameDoesNotStartABattle() {
         Battle battle = battle(CALM);
 
-        assertThrows(RefusedException.class, () -> battle.join("", HeroClass.MAGO));
+        assertThrows(RefusedException.class, () -> battle.join(1, "", HeroClass.MAGO, false));
 
         assertEquals(BattleView.Phase.WAITING, battle.view().phase());
     }
 
     @Test
-    void noHitIsLostWhenEveryoneAttacksAtOnce() throws Exception {
-        for (int round = 0; round < 50; round++) {
-            Battle battle = battle(CALM);
-            int players = 16;
-            ExecutorService threads = Executors.newFixedThreadPool(players);
-            CountDownLatch start = new CountDownLatch(1);
-            List<Future<?>> turns = new ArrayList<>();
-            for (int i = 0; i < players; i++) {
-                int id = battle.join("Herói " + i, HeroClass.ZUMBI);
-                turns.add(
-                        threads.submit(
-                                () -> {
-                                    start.await();
-                                    for (int turn = 0; turn < 5; turn++) {
-                                        battle.act(id, ATTACK);
-                                    }
-                                    return null;
-                                }));
-            }
-            start.countDown();
-            for (Future<?> turn : turns) {
-                turn.get();
-            }
-            threads.shutdown();
-            // The staff takes 50, plus 40%.
-            assertEquals(Battle.BOSS_LIFE - players * 5 * 70, battle.view().bossLife());
+    void theBossFollowsTheSizeOfTheGroup() {
+        Battle battle = battle(CALM);
+        battle.join(1, "Ana", HeroClass.GUERREIRO, false);
+        for (int i = 0; i < 10; i++) {
+            act(battle, 1, ATTACK);
+        }
+        assertEquals(6_400, battle.view().bossLife());
+
+        // Entering and leaving must not be a way of healing the boss, or of hurting it.
+        for (int id = 2; id < 50; id++) {
+            battle.join(id, "Bruno", HeroClass.MAGO, false);
+            assertEquals(12_800, battle.view().bossLife());
+            assertEquals(20_000, battle.view().bossMaxLife());
+            battle.leave(id);
+            assertEquals(6_400, battle.view().bossLife());
+            assertEquals(10_000, battle.view().bossMaxLife());
         }
     }
 
     @Test
+    void theRoomHasAnEnd() {
+        Battle battle = battle(CALM);
+        for (int id = 1; id <= Battle.MAX_HEROES; id++) {
+            battle.join(id, "Herói " + id, HeroClass.ZUMBI, false);
+        }
+        refused("A sala está cheia.", () -> battle.join(99, "Outro", HeroClass.ZUMBI, false));
+    }
+
+    @Test
     void randomBattlesAlwaysEndAndKeepTheLimits() {
-        Dice dice = Dice.random();
-        int wins = 0;
-        for (int i = 0; i < 300; i++) {
-            Battle battle = battle(dice);
-            battle.listen(
-                    (view, news) -> {
-                        assertTrue(view.bossLife() >= 0 && view.bossLife() <= Battle.BOSS_LIFE);
-                        for (HeroView h : view.heroes()) {
-                            assertTrue(h.life() >= 0 && h.life() <= h.heroClass().life());
-                            assertTrue(h.mana() >= 0 && h.mana() <= h.heroClass().mana());
-                        }
-                    });
+        for (int seed = 0; seed < 300; seed++) {
+            Battle battle = battle(Dice.seeded(seed));
             List<Integer> ids = new ArrayList<>();
             for (HeroClass c : HeroClass.values()) {
-                ids.add(battle.join(c.label(), c));
+                ids.add(ids.size() + 1);
+                battle.join(ids.size(), c.label(), c, false);
             }
+            int maxLife = 8 * Battle.BOSS_LIFE;
+            int bossLife = maxLife;
             for (int turn = 0; battle.view().phase() == BattleView.Phase.FIGHTING; turn++) {
                 assertTrue(turn < 100_000, "The battle does not end");
                 int id = ids.get(turn % ids.size());
-                if (hero(battle, id).alive()) {
-                    battle.act(id, ATTACK);
+                if (!hero(battle, id).alive()) {
+                    continue;
+                }
+                for (Event event : act(battle, id, Companion.choose(hero(battle, id)))) {
+                    if (event.type() == Event.Type.BOSS_HURT) {
+                        bossLife -= event.amount();
+                    } else if (event.type() == Event.Type.BOSS_HEAL) {
+                        bossLife += event.amount();
+                    }
+                }
+                assertEquals(bossLife, battle.view().bossLife(), "The events tell every change");
+                assertTrue(bossLife >= 0 && bossLife <= maxLife);
+                for (HeroView h : battle.view().heroes()) {
+                    assertTrue(h.life() >= 0 && h.life() <= h.heroClass().life());
+                    assertTrue(h.mana() >= 0 && h.mana() <= h.heroClass().mana());
                 }
             }
-            if (battle.view().phase() == BattleView.Phase.WON) {
-                wins++;
-            }
         }
-        assertTrue(wins > 0);
-        System.out.println("Wins: " + wins + " of 300");
     }
 }

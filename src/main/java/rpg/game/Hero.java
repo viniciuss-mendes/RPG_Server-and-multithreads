@@ -1,11 +1,12 @@
 package rpg.game;
 
-/** The state of a hero. Only {@link Battle} uses it, with its lock held. */
+/** The state of a hero. Only {@link Battle} uses it, from a single thread. */
 final class Hero {
 
     final int id;
     final String name;
     final HeroClass heroClass;
+    final boolean ally;
     int life;
     int mana;
     int strength;
@@ -14,10 +15,11 @@ final class Hero {
     boolean legendaryReady;
     long nextTurnAt = Long.MIN_VALUE;
 
-    Hero(int id, String name, HeroClass heroClass) {
+    Hero(int id, String name, HeroClass heroClass, boolean ally) {
         this.id = id;
         this.name = name;
         this.heroClass = heroClass;
+        this.ally = ally;
         life = heroClass.life();
         mana = heroClass.mana();
         strength = heroClass.strength();
@@ -42,6 +44,6 @@ final class Hero {
     }
 
     HeroView view() {
-        return new HeroView(id, name, heroClass, life, mana, weapon, legendaryReady);
+        return new HeroView(id, name, heroClass, ally, life, mana, weapon, legendaryReady);
     }
 }

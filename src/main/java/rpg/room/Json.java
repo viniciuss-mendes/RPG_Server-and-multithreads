@@ -1,15 +1,15 @@
-package rpg.server;
+package rpg.room;
 
 import java.util.Collection;
 import java.util.Map;
 import java.util.stream.Collectors;
 
 /** Writes maps, collections, text, numbers and booleans as JSON. */
-final class Json {
+public final class Json {
 
     private Json() {}
 
-    static String write(Object value) {
+    public static String write(Object value) {
         if (value instanceof Map<?, ?> map) {
             return map.entrySet().stream()
                     .map(e -> quote(e.getKey().toString()) + ":" + write(e.getValue()))
